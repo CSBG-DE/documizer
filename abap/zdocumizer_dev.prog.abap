@@ -13969,7 +13969,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
         text = lcl_t=>t( d = `Sortierung` e = `sorting` ) )
       ( level = 2 re = `LEADING\s+'0'|NO-ZERO`
         text = lcl_t=>t( d = `führende Nullen` e = `leading zeros` ) )
-      ( level = 2 re = `\s(CP|NP)\s|\sLIKE\s+'`
+      ( level = 2 re = `\s(CP|NP)\s|\sLIKE\s+'[^']*[%_]`
         text = lcl_t=>t( d = `Musterabfrage (CP/LIKE)` e = `pattern match (CP/LIKE)` ) ) ).
 
 *   1. Die Domaenen. Das Namensfeld darf * und + enthalten - PRODH*
@@ -14820,6 +14820,19 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     DATA lv_low  TYPE i.
     DATA lv_cut  TYPE i.
     DATA lv_nr   TYPE i.
+    DATA lv_tok  TYPE abap_bool.
+    DATA lv_infc TYPE abap_bool.
+    DATA lv_stmt TYPE string.
+    DATA lv_from TYPE i.
+    DATA lv_trim TYPE string.
+    TYPES: BEGIN OF ty_fcall,
+             from   TYPE i,
+             to     TYPE i,
+             level  TYPE i,
+             reason TYPE string,
+           END OF ty_fcall.
+    DATA lt_fcall TYPE STANDARD TABLE OF ty_fcall WITH EMPTY KEY.
+    DATA ls_fc    TYPE ty_fcall.
 
     CLEAR: ev_level, ev_reason, et_hits.
 
@@ -14887,17 +14900,71 @@ CLASS lcl_collector_dev IMPLEMENTATION.
 
     APPEND LINES OF lt_new TO lt_tok.
 
+*   Funktionsbausteinaufrufe gehen ueber mehrere Zeilen: CALL FUNCTION
+*   'CONVERSION_EXIT_ALPHA_INPUT' steht in der ersten, das Feld erst
+*   drei Zeilen tiefer bei OUTPUT = ... Gefunden im B4D-Lauf vom
+*   19.12.2026 (ZBSD_UPDATE_PRODH_LC01) - zeilenweise sah der Scan das
+*   nicht. Solche Aufrufe werden deshalb als ganze Anweisung bewertet
+*   und ab ihrer ersten Zeile ausgegeben.
+    CLEAR lv_from.
+    LOOP AT lt_code INTO lv_c.
+      lv_nr = sy-tabix.
+      IF lv_c IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      lv_trim = condense( lv_c ).
+      IF lv_from = 0.
+        IF lv_trim NP 'CALL FUNCTION *'.
+          CONTINUE.
+        ENDIF.
+        lv_from = lv_nr.
+        CLEAR lv_stmt.
+      ENDIF.
+      lv_stmt = |{ lv_stmt } { lv_trim }|.
+      IF substring( val = lv_trim off = strlen( lv_trim ) - 1 len = 1 ) = '.'
+         OR lv_nr - lv_from >= 40.
+        IF impact_has_token( iv_code = lv_stmt it_tok = lt_tok ) = abap_true.
+          impact_risk( EXPORTING iv_code   = lv_stmt
+                       IMPORTING ev_level  = lv_lvl
+                                 ev_reason = lv_rsn ).
+          APPEND VALUE #( from = lv_from to = lv_nr level = lv_lvl reason = lv_rsn ) TO lt_fcall.
+        ENDIF.
+        CLEAR lv_from.
+      ENDIF.
+    ENDLOOP.
+
 *   Zweite Runde: jede Zeile mit einem der Namen, bewertet. Auffaellige
 *   Zeilen kommen alle ins Dokument, unauffaellige bis P_MAXHIT.
     LOOP AT lt_code INTO lv_c.
       lv_nr = sy-tabix.
-      IF lv_c IS INITIAL OR impact_has_token( iv_code = lv_c it_tok = lt_tok ) = abap_false.
+      lv_infc = abap_false.
+      CLEAR ls_fc.
+      LOOP AT lt_fcall INTO ls_fc WHERE from <= lv_nr AND to >= lv_nr.
+        lv_infc = abap_true.
+        EXIT.
+      ENDLOOP.
+      lv_tok = abap_false.
+      IF lv_c IS NOT INITIAL.
+        lv_tok = impact_has_token( iv_code = lv_c it_tok = lt_tok ).
+      ENDIF.
+      IF lv_tok = abap_false AND lv_infc = abap_false.
         CONTINUE.
       ENDIF.
 
-      impact_risk( EXPORTING iv_code   = lv_c
-                   IMPORTING ev_level  = lv_lvl
-                             ev_reason = lv_rsn ).
+      IF lv_tok = abap_true.
+        impact_risk( EXPORTING iv_code   = lv_c
+                     IMPORTING ev_level  = lv_lvl
+                               ev_reason = lv_rsn ).
+      ELSE.
+        lv_lvl = 1.
+        CLEAR lv_rsn.
+      ENDIF.
+*     Die erste Zeile eines Aufrufs traegt die Bewertung des ganzen
+*     Aufrufs.
+      IF lv_infc = abap_true AND lv_nr = ls_fc-from AND ls_fc-level > lv_lvl.
+        lv_lvl = ls_fc-level.
+        lv_rsn = ls_fc-reason.
+      ENDIF.
       IF lv_lvl > ev_level.
         ev_level = lv_lvl.
       ENDIF.

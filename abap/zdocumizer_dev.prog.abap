@@ -15098,6 +15098,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     DATA lt_tok  TYPE ty_itoks.
     DATA lt_new  TYPE ty_itoks.
     DATA lt_carr TYPE ty_itoks.
+    DATA lv_sre  TYPE string.
     DATA lv_id   TYPE string.
     DATA lv_rest TYPE string.
     DATA lv_moff TYPE i.
@@ -15186,6 +15187,10 @@ CLASS lcl_collector_dev IMPLEMENTATION.
         IF lv_id IS NOT INITIAL.
           FIND FIRST OCCURRENCE OF '=' IN lv_c MATCH OFFSET lv_moff.
           lv_rest = substring( val = lv_c off = lv_moff + 1 ).
+*         Der Name selbst zaehlt rechts nicht mit: PRODH_MISSING =
+*         PRODH_MISSING + 1 ist ein Zaehler, kein Wertfluss.
+          lv_sre = `(^|[^A-Z0-9_])` && lv_id && `([^A-Z0-9_]|$)`.
+          REPLACE ALL OCCURRENCES OF REGEX lv_sre IN lv_rest WITH `$1 $2` ##REGEX_POSIX.
           IF impact_has_token( iv_code = lv_rest it_tok = lt_tok ) = abap_false.
             CLEAR lv_id.
           ENDIF.

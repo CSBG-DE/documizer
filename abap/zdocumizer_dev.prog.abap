@@ -7808,10 +7808,17 @@ CLASS lcl_collector_dev DEFINITION.
     TYPES ty_itoks TYPE STANDARD TABLE OF ty_itok WITH EMPTY KEY.
 *   LEVEL 3 = rot (bricht bei Buchstaben), 2 = gelb (Verhalten aendert
 *   sich, z.B. Sortierfolge), 1 = gruen (nur Verwendung).
+*   MASK: die Regel laeuft auf der Zeile mit unkenntlich gemachten
+*   Literalen - ein 'Q > 1800' in einem Text ist kein Groessenvergleich.
+*   DECL: die Regel gilt nur, wenn der Name in Gruppe 1 des Ausdrucks
+*   ein Werttraeger ist, also aus dem Feld gefuellt wird. Ein Zaehler
+*   PRODH_MISSING TYPE I traegt nur zufaellig PRODH im Namen.
     TYPES: BEGIN OF ty_irule,
              level TYPE i,
              re    TYPE string,
              text  TYPE string,
+             mask  TYPE abap_bool,
+             decl  TYPE abap_bool,
            END OF ty_irule.
     TYPES ty_irules TYPE STANDARD TABLE OF ty_irule WITH EMPTY KEY.
     DATA mt_ilevels   TYPE ty_ilevels.
@@ -7838,8 +7845,19 @@ CLASS lcl_collector_dev DEFINITION.
       IMPORTING iv_code       TYPE string
                 it_tok        TYPE ty_itoks
       RETURNING VALUE(rv_hit) TYPE abap_bool.
+    METHODS impact_whole_token
+      IMPORTING iv_code       TYPE string
+                it_tok        TYPE ty_itoks
+      RETURNING VALUE(rv_hit) TYPE abap_bool.
+    METHODS impact_mask
+      IMPORTING iv_code        TYPE string
+      RETURNING VALUE(rv_code) TYPE string.
+    METHODS impact_generated
+      IMPORTING iv_name       TYPE clike
+      RETURNING VALUE(rv_gen) TYPE abap_bool.
     METHODS impact_risk
       IMPORTING iv_code   TYPE string
+                it_carr   TYPE ty_itoks OPTIONAL
       EXPORTING ev_level  TYPE i
                 ev_reason TYPE string.
     METHODS impact_scan
@@ -13743,7 +13761,10 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
 
-    IF mv_used = abap_true AND mv_udep > 0.
+*   Beim Startpunkt DI hat die Impact-Analyse die Verwender schon
+*   vollstaendig ermittelt. Eine zweite Runde ueber den
+*   Verwendungsnachweis der Startobjekte verdoppelte nur.
+    IF mv_used = abap_true AND mv_udep > 0 AND mv_stype <> 'DI'.
 
       DATA lt_uq   TYPE ty_objrefs.
       DATA lt_uo   TYPE ty_objrefs.
@@ -13947,8 +13968,8 @@ CLASS lcl_collector_dev IMPLEMENTATION.
         text = lcl_t=>t( d = `Prüfung auf Buchstaben (CA/NA)` e = `letter check (CA/NA)` ) )
       ( level = 3 re = `CONVERSION_EXIT_ALPHA|ALPHA\s*=\s*(IN|OUT)`
         text = lcl_t=>t( d = `ALPHA-Konvertierung (führende Nullen)` e = `ALPHA conversion (leading zeros)` ) )
-      ( level = 3 re = `\sTYPE\s+(N|I|P|F|INT1|INT2|INT4|INT8|NUMC|DECFLOAT16|DECFLOAT34)(\s|[.,:]|$)`
-        text = lcl_t=>t( d = `numerische Typisierung` e = `numeric typing` ) )
+      ( level = 3 re = `([A-Z0-9_]+)\s+TYPE\s+(N|I|P|F|INT1|INT2|INT4|INT8|NUMC|DECFLOAT16|DECFLOAT34)(\s|[.,:]|$)`
+        text = lcl_t=>t( d = `numerische Typisierung` e = `numeric typing` ) decl = abap_true )
       ( level = 3 re = `\sAS\s+(NUMC|INT1|INT2|INT4|INT8|DEC|FLTP|D16N|D34N)(\s|[,)]|$)`
         text = lcl_t=>t( d = `CAST auf numerischen Typ` e = `CAST to numeric type` ) )
       ( level = 3 re = `CONV\s+(I|N|P|F|INT8|DECFLOAT16|DECFLOAT34)\(`
@@ -13958,38 +13979,110 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       ( level = 3 re = `NUMERIC_CHECK|CX_SY_CONVERSION_NO_NUMBER`
         text = lcl_t=>t( d = `Zahlenprüfung` e = `numeric check` ) )
       ( level = 2 re = `\sBETWEEN\s`
-        text = lcl_t=>t( d = `Bereichsabfrage (BETWEEN) - Sortierfolge` e = `range check (BETWEEN) - collation` ) )
-      ( level = 2 re = `\s(<|>|<=|>=|GT|LT|GE|LE)\s`
-        text = lcl_t=>t( d = `Größenvergleich - Sortierfolge` e = `magnitude comparison - collation` ) )
-      ( level = 2 re = `'[0-9][0-9 ]*[0-9]'`
+        text = lcl_t=>t( d = `Bereichsabfrage (BETWEEN) - Sortierfolge` e = `range check (BETWEEN) - collation` )
+        mask = abap_true )
+*     Groessenvergleich nur, wenn rechts kein Zahlenliteral steht: > 0
+*     und >= 2 vergleichen Zaehler und Laengen, nicht Hierarchiewerte.
+      ( level = 2 re = `\s(<|>|<=|>=|GT|LT|GE|LE)\s+[^0-9[:space:]-]`
+        text = lcl_t=>t( d = `Größenvergleich - Sortierfolge` e = `magnitude comparison - collation` )
+        mask = abap_true )
+*     Fester Ziffernwert nur in Vergleich, Zuweisung oder Konstante. Ein
+*     set_output_length( '20' ) ist ein Parameter, kein Hierarchiewert.
+      ( level = 2 re = `(=|\sEQ|\sNE|<>)\s*'[0-9][0-9 ]*'|'[0-9][0-9 ]*'\s*(=|EQ\s|NE\s|<>)|\sVALUE\s+'[0-9][0-9 ]*'`
         text = lcl_t=>t( d = `fester Ziffernwert im Code` e = `hard-coded digit value` ) )
       ( level = 2 re = `\+[0-9]+\([0-9]+\)|[A-Z0-9_>]\([0-9]+\)`
-        text = lcl_t=>t( d = `Teilfeldzugriff (Offset/Länge)` e = `substring access (offset/length)` ) )
+        text = lcl_t=>t( d = `Teilfeldzugriff (Offset/Länge)` e = `substring access (offset/length)` )
+        mask = abap_true )
       ( level = 2 re = `(^|\s)SORT\s`
-        text = lcl_t=>t( d = `Sortierung` e = `sorting` ) )
+        text = lcl_t=>t( d = `Sortierung` e = `sorting` ) mask = abap_true )
       ( level = 2 re = `LEADING\s+'0'|NO-ZERO`
         text = lcl_t=>t( d = `führende Nullen` e = `leading zeros` ) )
       ( level = 2 re = `\s(CP|NP)\s|\sLIKE\s+'[^']*[%_]`
         text = lcl_t=>t( d = `Musterabfrage (CP/LIKE)` e = `pattern match (CP/LIKE)` ) ) ).
 
-*   1. Die Domaenen. Das Namensfeld darf * und + enthalten - PRODH*
-*      nimmt die Ebenendomaenen PRODH1..3 mit.
-    DATA lv_like TYPE c LENGTH 70.
+*   1. Die Domaenen. Das Namensfeld ist eine Liste, durch Kommas
+*      getrennt: PRODH,PRODH1. Ein Element mit * oder + ist ein Muster.
+*      Muster allein waren zu grob - PRODH* traf im B4D-Lauf vom
+*      21.12.2026 auch PRODHX, PRODH_HTYPE und andere ohne Bezug zur
+*      Hierarchie.
     DATA lv_str  TYPE string.
-    lv_str = mv_sval.
-    REPLACE ALL OCCURRENCES OF `#` IN lv_str WITH `##`.
-    REPLACE ALL OCCURRENCES OF `_` IN lv_str WITH `#_`.
-    REPLACE ALL OCCURRENCES OF `%` IN lv_str WITH `#%`.
-    REPLACE ALL OCCURRENCES OF `*` IN lv_str WITH `%`.
-    REPLACE ALL OCCURRENCES OF `+` IN lv_str WITH `_`.
-    lv_like = lv_str.
+    DATA lt_part TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+    DATA lt_pat  TYPE RANGE OF domname.
+    SPLIT mv_sval AT ',' INTO TABLE lt_part.
+    LOOP AT lt_part INTO lv_str.
+      CONDENSE lv_str NO-GAPS.
+      IF lv_str IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      APPEND VALUE #( sign   = 'I'
+                      option = COND #( WHEN lv_str CA '*+' THEN 'CP' ELSE 'EQ' )
+                      low    = lv_str ) TO lt_pat.
+    ENDLOOP.
 
-    SELECT domname, datatype, leng, convexit, entitytab
-      FROM dd01l
-      WHERE domname LIKE @lv_like ESCAPE '#' AND as4local = 'A'
-      ORDER BY domname
-      INTO TABLE @DATA(lt_dom)
-      UP TO 50 ROWS.
+*   Eine leere Range liest alles - deshalb nur mit Muster.
+    TYPES: BEGIN OF ty_dom,
+             domname   TYPE dd01l-domname,
+             datatype  TYPE dd01l-datatype,
+             leng      TYPE dd01l-leng,
+             convexit  TYPE dd01l-convexit,
+             entitytab TYPE dd01l-entitytab,
+           END OF ty_dom.
+    DATA lt_dom TYPE STANDARD TABLE OF ty_dom WITH EMPTY KEY.
+    IF lt_pat IS NOT INITIAL.
+      SELECT domname, datatype, leng, convexit, entitytab
+        FROM dd01l
+        WHERE domname IN @lt_pat AND as4local = 'A'
+        ORDER BY domname
+        INTO TABLE @lt_dom
+        UP TO 50 ROWS.
+    ENDIF.
+
+*   Die Domaenen der Hierarchieebenen kommen bei PRODH von selbst dazu:
+*   aus den Komponenten von PRODHS, einschliesslich Append. Die
+*   Kundenebenen (in B4D ZZPRODH4-7) heissen in jedem System anders und
+*   fehlten deshalb bei PRODH*. Eine generische Domaene (CHAR2 o. ae.)
+*   wird nicht uebernommen - sie braechte tausende fremde Felder mit.
+    DATA lt_lvdom TYPE RANGE OF domname.
+    DATA lt_lvadd TYPE RANGE OF domname.
+    DATA lt_lvgen TYPE STANDARD TABLE OF domname WITH EMPTY KEY.
+    READ TABLE lt_dom TRANSPORTING NO FIELDS WITH KEY domname = 'PRODH'.
+    IF sy-subrc = 0.
+      SELECT fieldname, rollname, domname FROM dd03l
+        WHERE tabname = 'PRODHS' AND as4local = 'A' AND fieldname NOT LIKE '.%'
+        INTO TABLE @DATA(lt_lvf).
+      LOOP AT lt_lvf ASSIGNING FIELD-SYMBOL(<ls_lvf>)
+           WHERE domname IS INITIAL AND rollname IS NOT INITIAL.
+        SELECT SINGLE domname FROM dd04l
+          WHERE rollname = @<ls_lvf>-rollname AND as4local = 'A'
+          INTO @<ls_lvf>-domname.
+      ENDLOOP.
+      LOOP AT lt_lvf INTO DATA(ls_lvf) WHERE domname IS NOT INITIAL.
+        APPEND VALUE #( sign = 'I' option = 'EQ' low = ls_lvf-domname ) TO lt_lvdom.
+      ENDLOOP.
+      SORT lt_lvdom BY low.
+      DELETE ADJACENT DUPLICATES FROM lt_lvdom COMPARING low.
+      LOOP AT lt_lvdom INTO DATA(ls_lvd).
+        READ TABLE lt_dom TRANSPORTING NO FIELDS WITH KEY domname = ls_lvd-low.
+        IF sy-subrc = 0.
+          CONTINUE.
+        ENDIF.
+        SELECT COUNT(*) FROM dd04l
+          WHERE domname = @ls_lvd-low AND as4local = 'A'
+          INTO @DATA(lv_dcnt).
+        IF lv_dcnt > 50.
+          APPEND ls_lvd-low TO lt_lvgen.
+          CONTINUE.
+        ENDIF.
+        APPEND ls_lvd TO lt_lvadd.
+      ENDLOOP.
+      IF lt_lvadd IS NOT INITIAL.
+        SELECT domname, datatype, leng, convexit, entitytab
+          FROM dd01l
+          WHERE domname IN @lt_lvadd AND as4local = 'A'
+          APPENDING TABLE @lt_dom.
+        SORT lt_dom BY domname.
+      ENDIF.
+    ENDIF.
 
     eo_chapter->add_child( lo_c1 ).
 
@@ -14002,6 +14095,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     ENDIF.
 
     DATA lt_domr TYPE RANGE OF domname.
+    DATA lv_nfor TYPE i.
     DATA(lo_dom) = NEW lcl_object( iv_type = 'LIST' iv_name = `DOMA` ).
     lo_dom->set_note( lcl_t=>t( d = `Domänen` e = `Domains` ) ).
     LOOP AT lt_dom INTO DATA(ls_dom).
@@ -14013,9 +14107,30 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       IF ls_dom-entitytab IS NOT INITIAL.
         lv_dtxt = |{ lv_dtxt }, { lcl_t=>t( d = `Wertetabelle` e = `value table` ) } { ls_dom-entitytab }|.
       ENDIF.
+      IF ls_dom-domname IN lt_lvdom AND lt_lvdom IS NOT INITIAL.
+        lv_dtxt = |{ lv_dtxt }, { lcl_t=>t( d = `Ebenendomäne aus PRODHS` e = `level domain from PRODHS` ) }|.
+      ELSEIF ls_dom-domname <> 'PRODH'.
+        lv_nfor = lv_nfor + 1.
+      ENDIF.
       lo_dom->add_field( VALUE #( name = CONV string( ls_dom-domname ) rollname = lv_dtxt ) ).
     ENDLOOP.
+    LOOP AT lt_lvgen INTO DATA(lv_gdom).
+      lo_dom->add_field( VALUE #(
+        name     = CONV string( lv_gdom )
+        rollname = lcl_t=>t( d = `Ebenendomäne aus PRODHS, generisch - nicht einbezogen`
+                             e = `level domain from PRODHS, generic - not included` ) ) ).
+    ENDLOOP.
     lo_c1->add_object( lo_dom ).
+
+*   Ein Platzhalter, der neben der Hierarchie noch anderes trifft, gehoert
+*   gemeldet - die Felder fremder Domaenen landen sonst still in allen
+*   Listen.
+    IF mv_sval CA '*+' AND lv_nfor > 1.
+      DATA(lo_wild) = NEW lcl_object( iv_type = 'NOTE' iv_name = `WILDCARD` ).
+      lo_wild->set_note( lcl_t=>t( d = `Platzhalter trifft auch fremde Domänen; Liste prüfen.`
+                                   e = `Wildcard also matches unrelated domains; check the list.` ) ).
+      lo_c1->add_object( lo_wild ).
+    ENDIF.
 
 *   2. Die Ebenenstruktur. Bei der Produkthierarchie steht sie in der
 *      DDIC-Struktur PRODHS, die der Kunde im Customizing an seine
@@ -14181,6 +14296,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
              obj    TYPE REF TO lcl_object,
            END OF ty_sum.
     DATA lt_sum   TYPE STANDARD TABLE OF ty_sum WITH EMPTY KEY.
+    DATA lt_gen   TYPE STANDARD TABLE OF sobj_name WITH EMPTY KEY.
     DATA lt_tok   TYPE ty_itoks.
     DATA lt_hits  TYPE ty_fields.
     DATA lv_level TYPE i.
@@ -14224,12 +14340,14 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       DATA(lt_cown) = own_names( VALUE #( ( lv_cat ) ) ).
       DATA ls_user TYPE ty_objref.
       CLEAR ls_user.
+      DATA lv_cgen TYPE tadir-genflag.
+      CLEAR lv_cgen.
       IF lt_cown IS NOT INITIAL.
-        SELECT SINGLE object FROM tadir
+        SELECT SINGLE object, genflag FROM tadir
           WHERE pgmid = 'R3TR' AND delflag = @abap_false
             AND object IN ( 'PROG', 'FUGR', 'CLAS', 'INTF' )
             AND obj_name = @lv_cat
-          INTO @DATA(lv_cobj).
+          INTO (@DATA(lv_cobj), @lv_cgen).
         IF sy-subrc = 0.
           ls_user = VALUE #( type = lv_cobj name = lv_cat ).
         ENDIF.
@@ -14240,10 +14358,22 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       IF ls_user IS INITIAL.
         CONTINUE.
       ENDIF.
-      READ TABLE mt_imp_users TRANSPORTING NO FIELDS
-           WITH KEY type = ls_user-type name = ls_user-name.
-      IF sy-subrc <> 0.
-        APPEND ls_user TO mt_imp_users.
+
+*     Generierter Code ist kein Verwender, den jemand anpasst: MDG
+*     (/1GY/), CO-PA-Ableitung (RKE_DERIVATION_*) und aehnliches. Im
+*     B4D-Lauf vom 21.12.2026 waren das 89 von den eigenen Verwendern.
+*     Er wird nur genannt, nicht bewertet und nicht dokumentiert. Bei
+*     der CO-PA-Ableitung steckt die eigentliche Logik in den Regeln
+*     (Daten) - darauf weist das Customizing-Kapitel hin.
+      IF lv_cgen = abap_true
+         OR impact_generated( ls_inc-include ) = abap_true
+         OR impact_generated( ls_user-name ) = abap_true
+         OR impact_generated( lv_main ) = abap_true.
+        READ TABLE lt_gen TRANSPORTING NO FIELDS WITH KEY table_line = ls_user-name.
+        IF sy-subrc <> 0.
+          APPEND ls_user-name TO lt_gen.
+        ENDIF.
+        CONTINUE.
       ENDIF.
 
 *     Die Suchbegriffe: die Felder, die dieses Include laut Index
@@ -14289,9 +14419,28 @@ CLASS lcl_collector_dev IMPLEMENTATION.
                              ev_reason  = lv_rsn
                              et_hits    = lt_hits ).
 
+*     Nur wer rot oder gelb ist, wird unter "Verwendende Objekte" voll
+*     dokumentiert. Die gruenen stehen in der Bewertung; jeden davon
+*     ganz auszugeben machte das Dokument in B4D 175 MB gross.
+      IF lv_level >= 2.
+        READ TABLE mt_imp_users TRANSPORTING NO FIELDS
+             WITH KEY type = ls_user-type name = ls_user-name.
+        IF sy-subrc <> 0.
+          APPEND ls_user TO mt_imp_users.
+        ENDIF.
+      ENDIF.
+
       DATA(lv_sname) = COND string( WHEN ls_user-name = ls_inc-include
                                     THEN |{ ls_inc-include }|
                                     ELSE |{ ls_user-name } / { ls_inc-include }| ).
+*     Partner-Namensraeume sind eigener Code, aber nicht unbedingt der
+*     des Kunden - der Leser soll sie auf einen Blick erkennen.
+      IF strlen( ls_user-name ) > 1 AND ls_user-name(1) = '/'.
+        FIND FIRST OCCURRENCE OF '/' IN SECTION OFFSET 1 OF ls_user-name MATCH OFFSET DATA(lv_nsend).
+        IF sy-subrc = 0.
+          lv_sname = |{ lv_sname } ({ lcl_t=>t( d = `Namensraum` e = `namespace` ) } { substring( val = ls_user-name len = lv_nsend + 1 ) })|.
+        ENDIF.
+      ENDIF.
       DATA(lo_src) = NEW lcl_object( iv_type = 'SOURCE' iv_name = CONV string( ls_inc-include ) ).
       lo_src->set_note( |{ lv_sname } - { impact_level_text( lv_level ) }| ).
       LOOP AT lt_hits INTO DATA(ls_h).
@@ -14423,8 +14572,21 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     lo_cnt->add_field( VALUE #( name = impact_level_text( 2 ) rollname = |{ lv_n2 }| ) ).
     lo_cnt->add_field( VALUE #( name = impact_level_text( 1 ) rollname = |{ lv_n1 }| ) ).
     lo_cnt->add_field( VALUE #( name = impact_level_text( 0 ) rollname = |{ lv_n0 }| ) ).
+    lo_cnt->add_field( VALUE #( name = lcl_t=>t( d = `generiert (nicht bewertet)` e = `generated (not assessed)` )
+                                rollname = |{ lines( lt_gen ) }| ) ).
     lo_c3->add_object( lo_cnt ).
     lo_c3->add_object( lo_sum ).
+
+    SORT lt_gen BY table_line.
+    IF lt_gen IS NOT INITIAL.
+      DATA(lo_gen) = NEW lcl_object( iv_type = 'LIST' iv_name = `GENERATED` ).
+      lo_gen->set_note( lcl_t=>t( d = `Generierter Code` e = `Generated code` ) ).
+      LOOP AT lt_gen INTO DATA(lv_gname).
+        lo_gen->add_field( VALUE #( name     = CONV string( lv_gname )
+                                    rollname = lcl_t=>t( d = `generiert` e = `generated` ) ) ).
+      ENDLOOP.
+      lo_c3->add_object( lo_gen ).
+    ENDIF.
 
     DATA(lo_leg) = NEW lcl_object( iv_type = 'ATTR' iv_name = `LEGEND` ).
     lo_leg->set_note( lcl_t=>t( d = `Bewertungsregeln` e = `Assessment rules` ) ).
@@ -14480,6 +14642,46 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       lo_ct->add_field( VALUE #( name = lv_str rollname = lcl_t=>t( d = `Schlüsselwerte sind Daten` e = `key values are data` ) ) ).
     ENDLOOP.
     lo_c5->add_object( lo_ct ).
+
+*   CO-PA-Ableitung: die Programme RKE_DERIVATION_<Mandant>_<ERKRS>
+*   werden aus den Ableitungsregeln generiert. Wer dort eine Ebene der
+*   Hierarchie abfragt, tut das in den Regeln und ihren Werten - nicht
+*   im Code, den der Scan sehen koennte.
+    DATA lt_seg TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_rke,
+             erkrs TYPE string,
+             progs TYPE string,
+           END OF ty_rke.
+    DATA lt_rke TYPE SORTED TABLE OF ty_rke WITH UNIQUE KEY erkrs.
+    DATA ls_rke TYPE ty_rke.
+    LOOP AT lt_gen INTO lv_gname WHERE table_line CP 'RKE_DERIVATION_*'.
+      SPLIT lv_gname AT '_' INTO TABLE lt_seg.
+      CLEAR ls_rke.
+      READ TABLE lt_seg INTO ls_rke-erkrs INDEX 4.
+      IF ls_rke-erkrs IS INITIAL.
+        ls_rke-erkrs = `?`.
+      ENDIF.
+      READ TABLE lt_rke INTO DATA(ls_rkeo) WITH TABLE KEY erkrs = ls_rke-erkrs.
+      IF sy-subrc = 0.
+        ls_rkeo-progs = |{ ls_rkeo-progs }, { lv_gname }|.
+        MODIFY TABLE lt_rke FROM ls_rkeo.
+      ELSE.
+        ls_rke-progs = lv_gname.
+        INSERT ls_rke INTO TABLE lt_rke.
+      ENDIF.
+    ENDLOOP.
+    IF lt_rke IS NOT INITIAL.
+      DATA(lo_rke) = NEW lcl_object( iv_type = 'LIST' iv_name = `COPA_DERIVATION` ).
+      lo_rke->set_note( lcl_t=>t(
+        d = `CO-PA-Ableitung nutzt Hierarchieebenen. Die Ableitungsregeln (KEDR) und ihre Werte prüfen.`
+        e = `CO-PA derivation uses hierarchy levels. Check the derivation rules (KEDR) and their values.` ) ).
+      LOOP AT lt_rke INTO ls_rke.
+        lo_rke->add_field( VALUE #(
+          name     = |{ lcl_t=>t( d = `Ergebnisbereich` e = `Operating concern` ) } { ls_rke-erkrs }|
+          rollname = |{ lcl_t=>t( d = `Programme` e = `programs` ) }: { ls_rke-progs }| ) ).
+      ENDLOOP.
+      lo_c5->add_object( lo_rke ).
+    ENDIF.
     eo_chapter->add_child( lo_c5 ).
 
 *   9. Was diese Analyse nicht sieht. Gehoert ins Dokument - sonst liest
@@ -14514,7 +14716,10 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     eo_chapter->add_child( lo_c6 ).
 
 *   10. Was als Startobjekt dokumentiert wird: die eigenen Traeger -
-*       Domaenen, Datenelemente, Tabellen, Strukturen, Tabellentypen.
+*       Domaenen, Datenelemente und transparente Tabellen. Strukturen,
+*       Appends und Tabellentypen stehen nur in der Feldliste 1.2: jede
+*       davon als eigenes Kapitel (in B4D z. B. /ACIM/S_*) blaehte das
+*       Dokument auf, ohne etwas ueber gespeicherte Werte zu sagen.
     CLEAR lt_nm.
     LOOP AT lt_own INTO DATA(lv_ownname).
       APPEND lv_ownname TO lt_nm.
@@ -14523,11 +14728,17 @@ CLASS lcl_collector_dev IMPLEMENTATION.
       SELECT object, obj_name FROM tadir
         FOR ALL ENTRIES IN @lt_nm
         WHERE pgmid = 'R3TR' AND delflag = @abap_false
-          AND object IN ( 'DOMA', 'DTEL', 'TABL', 'VIEW', 'TTYP' )
+          AND object IN ( 'DOMA', 'DTEL', 'TABL' )
           AND obj_name = @lt_nm-table_line
         INTO TABLE @DATA(lt_scat).
       SORT lt_scat BY object obj_name.
       LOOP AT lt_scat INTO DATA(ls_scat).
+        IF ls_scat-object = 'TABL'.
+          READ TABLE lt_tcl INTO ls_tcl WITH KEY tabname = CONV tabname( ls_scat-obj_name ) BINARY SEARCH.
+          IF sy-subrc <> 0 OR ls_tcl-tabclass <> 'TRANSP'.
+            CONTINUE.
+          ENDIF.
+        ENDIF.
         APPEND VALUE #( type = ls_scat-object name = ls_scat-obj_name ) TO et_start.
       ENDLOOP.
     ENDIF.
@@ -14748,22 +14959,97 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     ENDLOOP.
   ENDMETHOD.
 
+  METHOD impact_whole_token.
+*   Trifft die Zeile einen Suchbegriff als ganzes Wort? PRODH in
+*   PRODH_MISSING ist nur ein Teil eines laengeren Namens - ein Zaehler
+*   oder eine Laenge, kein Hierarchiewert.
+    DATA lv_re TYPE string.
+    LOOP AT it_tok INTO DATA(ls_t).
+      lv_re = `(^|[^A-Z0-9_])` && ls_t-tok && `([^A-Z0-9_]|$)`.
+      FIND FIRST OCCURRENCE OF REGEX lv_re IN iv_code ##REGEX_POSIX.
+      IF sy-subrc = 0.
+        rv_hit = abap_true.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD impact_mask.
+*   Die Zeile mit unkenntlich gemachten Literalen. Strukturregeln
+*   (Vergleich, BETWEEN, SORT, Teilfeld) sollen nicht auf Text in
+*   Anfuehrungszeichen ansprechen: set_short_text( 'Q > 1800' ) war im
+*   B4D-Lauf ein "Groessenvergleich". Erst die Backquotes, weil darin
+*   ein Hochkomma stehen darf.
+    rv_code = iv_code.
+    REPLACE ALL OCCURRENCES OF REGEX '`[^`]*`' IN rv_code WITH '`X`' ##REGEX_POSIX.
+    REPLACE ALL OCCURRENCES OF REGEX `'[^']*'` IN rv_code WITH `'X'` ##REGEX_POSIX.
+  ENDMETHOD.
+
+  METHOD impact_generated.
+*   Generierter Code am Namen erkannt: MDG (/1GY/), Workbench-Generate
+*   (/1BCDWB/, /1BCWDY/), temporaere Programme (%...), CO-PA (RKE_...)
+*   und Generierungsprogramme GP + 30 Zeichen. Das Generierungs-
+*   kennzeichen in TADIR prueft der Aufrufer zusaetzlich, wo es einen
+*   Katalogeintrag gibt - generierte Includes haben oft keinen.
+    DATA lv_n TYPE string.
+    lv_n = to_upper( condense( CONV string( iv_name ) ) ).
+    IF lv_n IS INITIAL.
+      RETURN.
+    ENDIF.
+    IF lv_n CP '/1GY/*' OR lv_n CP '/1BCDWB/*' OR lv_n CP '/1BCWDY/*'
+       OR lv_n CP 'RKE_*' OR substring( val = lv_n len = 1 ) = '%'
+       OR ( strlen( lv_n ) = 32 AND substring( val = lv_n len = 2 ) = 'GP' ).
+      rv_gen = abap_true.
+    ENDIF.
+  ENDMETHOD.
+
   METHOD impact_risk.
 
     DATA lv_c   TYPE string.
+    DATA lv_m   TYPE string.
     DATA lv_o   TYPE string.
     DATA lv_l   TYPE string.
+    DATA lv_id  TYPE string.
+    DATA lv_ok  TYPE abap_bool.
     DATA lv_sum TYPE i.
 
     ev_level = 1.
     CLEAR ev_reason.
 *   Ein Leerzeichen an beiden Enden - die Regeln verlangen Wortgrenzen.
     lv_c = | { iv_code } |.
+    lv_m = impact_mask( lv_c ).
 
     LOOP AT mt_irules INTO DATA(ls_r).
-      FIND FIRST OCCURRENCE OF REGEX ls_r-re IN lv_c ##REGEX_POSIX.
-      IF sy-subrc <> 0.
-        CONTINUE.
+      IF ls_r-decl = abap_true.
+*       Nur ein Werttraeger zaehlt. Bei DATA: a TYPE i, b TYPE n
+*       wird jede Deklaration der Zeile geprueft.
+        FIND ALL OCCURRENCES OF REGEX ls_r-re IN lv_c RESULTS DATA(lt_res) ##REGEX_POSIX.
+        lv_ok = abap_false.
+        LOOP AT lt_res INTO DATA(ls_res).
+          READ TABLE ls_res-submatches INTO DATA(ls_sub) INDEX 1.
+          IF sy-subrc <> 0 OR ls_sub-offset < 0.
+            CONTINUE.
+          ENDIF.
+          lv_id = substring( val = lv_c off = ls_sub-offset len = ls_sub-length ).
+          READ TABLE it_carr TRANSPORTING NO FIELDS WITH KEY tok = lv_id.
+          IF sy-subrc = 0.
+            lv_ok = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_ok = abap_false.
+          CONTINUE.
+        ENDIF.
+      ELSEIF ls_r-mask = abap_true.
+        FIND FIRST OCCURRENCE OF REGEX ls_r-re IN lv_m ##REGEX_POSIX.
+        IF sy-subrc <> 0.
+          CONTINUE.
+        ENDIF.
+      ELSE.
+        FIND FIRST OCCURRENCE OF REGEX ls_r-re IN lv_c ##REGEX_POSIX.
+        IF sy-subrc <> 0.
+          CONTINUE.
+        ENDIF.
       ENDIF.
       IF ls_r-level > ev_level.
         ev_level = ls_r-level.
@@ -14778,10 +15064,10 @@ CLASS lcl_collector_dev IMPLEMENTATION.
 *   zweite, +0(10) die erste und zweite zusammen.
     IF mt_ilevels IS NOT INITIAL.
       CLEAR: lv_o, lv_l.
-      FIND FIRST OCCURRENCE OF REGEX `\+([0-9]+)\(([0-9]+)\)` IN lv_c
+      FIND FIRST OCCURRENCE OF REGEX `\+([0-9]+)\(([0-9]+)\)` IN lv_m
            SUBMATCHES lv_o lv_l ##REGEX_POSIX.
       IF sy-subrc <> 0.
-        FIND FIRST OCCURRENCE OF REGEX `[A-Z0-9_>]\(([0-9]+)\)` IN lv_c
+        FIND FIRST OCCURRENCE OF REGEX `[A-Z0-9_>]\(([0-9]+)\)` IN lv_m
              SUBMATCHES lv_l ##REGEX_POSIX.
         IF sy-subrc = 0.
           lv_o = `0`.
@@ -14811,6 +15097,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
     DATA lt_code TYPE STANDARD TABLE OF string WITH EMPTY KEY.
     DATA lt_tok  TYPE ty_itoks.
     DATA lt_new  TYPE ty_itoks.
+    DATA lt_carr TYPE ty_itoks.
     DATA lv_id   TYPE string.
     DATA lv_rest TYPE string.
     DATA lv_moff TYPE i.
@@ -14852,8 +15139,23 @@ CLASS lcl_collector_dev IMPLEMENTATION.
 *   als Typ und eine Zuweisung aus dem Feld bringen neue Namen mit; die
 *   zweite Runde sucht dann auch nach ihnen. Eine Stufe weit - der
 *   Datenfluss ueber Parameter bleibt aussen vor.
+*   Neben den neuen Suchbegriffen entstehen dabei die Werttraeger: jeder
+*   Name, in den der Wert fliesst - auch einer, der selbst schon PRODH
+*   im Namen traegt. Nur fuer sie gilt die Regel "numerische
+*   Typisierung"; ein Zaehler PRODH_MISSING TYPE I bleibt aussen vor.
+*   Eine Laenge oder Anzahl (STRLEN, LINES, DESCRIBE FIELD) traegt den
+*   Wert nicht weiter - im B4D-Lauf vom 21.12.2026 waren solche
+*   Variablen die meisten roten Fehlalarme.
     LOOP AT lt_code INTO DATA(lv_c).
       IF lv_c IS INITIAL OR impact_has_token( iv_code = lv_c it_tok = lt_tok ) = abap_false.
+        CONTINUE.
+      ENDIF.
+      IF lv_c CS 'DESCRIBE FIELD'.
+        CONTINUE.
+      ENDIF.
+      FIND FIRST OCCURRENCE OF REGEX `=\s*(STRLEN|XSTRLEN|NUMOFCHAR|CHARLEN|DBMAXLEN|LINES)\(`
+           IN lv_c ##REGEX_POSIX.
+      IF sy-subrc = 0.
         CONTINUE.
       ENDIF.
       CLEAR lv_id.
@@ -14872,21 +15174,38 @@ CLASS lcl_collector_dev IMPLEMENTATION.
         FIND FIRST OCCURRENCE OF REGEX `SELECT-OPTIONS:?\s+([A-Z0-9_]+)\s+FOR\s`
              IN lv_c SUBMATCHES lv_id ##REGEX_POSIX.
       ENDIF.
+*     Bei einer Zuweisung muss das Feld rechts stehen. Steht es nur
+*     links (LV_PRODH2 = LV_LEN), fliesst kein Hierarchiewert.
       IF lv_id IS INITIAL.
         FIND FIRST OCCURRENCE OF REGEX `^\s*DATA\(([A-Z0-9_]+)\)\s*=`
              IN lv_c SUBMATCHES lv_id ##REGEX_POSIX.
+        IF lv_id IS INITIAL.
+          FIND FIRST OCCURRENCE OF REGEX `^\s*([A-Z0-9_/<>~-]+)\s*\??=\s`
+               IN lv_c SUBMATCHES lv_id ##REGEX_POSIX.
+        ENDIF.
+        IF lv_id IS NOT INITIAL.
+          FIND FIRST OCCURRENCE OF '=' IN lv_c MATCH OFFSET lv_moff.
+          lv_rest = substring( val = lv_c off = lv_moff + 1 ).
+          IF impact_has_token( iv_code = lv_rest it_tok = lt_tok ) = abap_false.
+            CLEAR lv_id.
+          ENDIF.
+        ENDIF.
       ENDIF.
       IF lv_id IS INITIAL.
-        FIND FIRST OCCURRENCE OF REGEX `^\s*([A-Z0-9_/<>~-]+)\s*\??=\s`
-             IN lv_c SUBMATCHES lv_id ##REGEX_POSIX.
-      ENDIF.
-      IF lv_id IS INITIAL.
-        FIND FIRST OCCURRENCE OF REGEX `^\s*MOVE\s.*\sTO\s+([A-Z0-9_/<>~-]+)`
-             IN lv_c SUBMATCHES lv_id ##REGEX_POSIX.
+        FIND FIRST OCCURRENCE OF REGEX `^\s*MOVE\s(.*)\sTO\s+([A-Z0-9_/<>~-]+)`
+             IN lv_c SUBMATCHES lv_rest lv_id ##REGEX_POSIX.
+        IF lv_id IS NOT INITIAL
+           AND impact_has_token( iv_code = lv_rest it_tok = lt_tok ) = abap_false.
+          CLEAR lv_id.
+        ENDIF.
       ENDIF.
 
       IF lv_id IS INITIAL OR strlen( lv_id ) < 3.
         CONTINUE.
+      ENDIF.
+      READ TABLE lt_carr TRANSPORTING NO FIELDS WITH KEY tok = lv_id.
+      IF sy-subrc <> 0 AND lines( lt_carr ) < 200.
+        APPEND VALUE #( tok = lv_id exact = abap_true ) TO lt_carr.
       ENDIF.
 *     Steht das Feld selbst links, ist nichts Neues gewonnen.
       IF impact_has_token( iv_code = lv_id it_tok = it_tok ) = abap_true.
@@ -14925,6 +15244,7 @@ CLASS lcl_collector_dev IMPLEMENTATION.
          OR lv_nr - lv_from >= 40.
         IF impact_has_token( iv_code = lv_stmt it_tok = lt_tok ) = abap_true.
           impact_risk( EXPORTING iv_code   = lv_stmt
+                                 it_carr   = lt_carr
                        IMPORTING ev_level  = lv_lvl
                                  ev_reason = lv_rsn ).
           APPEND VALUE #( from = lv_from to = lv_nr level = lv_lvl reason = lv_rsn ) TO lt_fcall.
@@ -14953,8 +15273,16 @@ CLASS lcl_collector_dev IMPLEMENTATION.
 
       IF lv_tok = abap_true.
         impact_risk( EXPORTING iv_code   = lv_c
+                               it_carr   = lt_carr
                      IMPORTING ev_level  = lv_lvl
                                ev_reason = lv_rsn ).
+*       Trifft die Zeile das Feld nur als Teil eines laengeren Namens
+*       (PRODH in NO_PRODH_FOUND), bleibt sie Fundstelle, wird aber
+*       hoechstens gelb. Der ganze CALL FUNCTION behaelt seine Bewertung
+*       unten - dort heisst der Parameter oft nur CV_PRODH.
+        IF lv_lvl > 2 AND impact_whole_token( iv_code = lv_c it_tok = lt_tok ) = abap_false.
+          lv_lvl = 2.
+        ENDIF.
       ELSE.
         lv_lvl = 1.
         CLEAR lv_rsn.
@@ -15859,6 +16187,8 @@ FORM fname_object CHANGING cv_part TYPE string.
 * unter Windows nicht erlaubt.
   REPLACE ALL OCCURRENCES OF `*` IN lv_name WITH `x`.
   REPLACE ALL OCCURRENCES OF `+` IN lv_name WITH `x`.
+* Eine Liste (PRODH,PRODH1) traegt Kommas.
+  REPLACE ALL OCCURRENCES OF `,` IN lv_name WITH `_`.
   CONDENSE lv_name NO-GAPS.
   IF lv_name IS INITIAL.
     RETURN.
